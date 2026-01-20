@@ -1,0 +1,25 @@
+{
+  "CharacterId": "auren-vale",
+  "UserId": "test1",
+  "UserProfile": {
+    "PreferredName": "Szymon",
+    "WritingStyle": "kr\u00F3tko",
+    "TraitsObserved": []
+  },
+  "Relationship": {
+    "Friendship": 5,
+    "Trust": 5,
+    "Romance": 0,
+    "Hostility": 0,
+    "CurrentLevel": "Obcy"
+  },
+  "Notes": [
+    {
+      "AtUtc": "2026-01-20T18:38:12.6518879Z",
+      "Topic": "Dane u\u017Cytkownika",
+      "Note": "U\u017Cytkownik poda\u0142 imi\u0119: Szymon",
+      "Importance": 3
+    }
+  ],
+  "Summary": "Rozmowa jest w toku. Posta\u0107 buduje notatki o u\u017Cytkowniku na podstawie kolejnych wiadomo\u015Bci."
+}
