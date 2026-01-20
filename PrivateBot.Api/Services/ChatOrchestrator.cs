@@ -362,3 +362,4 @@ Użytkownik: {req.Message}
     return s.Replace("\r", " ").Replace("\n", " ").Trim();
   }
 }
+// test git dziala
