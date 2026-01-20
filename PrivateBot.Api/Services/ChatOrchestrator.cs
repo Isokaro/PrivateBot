@@ -7,6 +7,12 @@ namespace PrivateBot.Api.Services;
 
 public sealed class ChatOrchestrator
 {
+  private const string DefaultModel = "llama3.1:8b";
+
+  // żeby prompt nie rósł bez końca
+  private const int MaxSessionTurnsInPrompt = 18;     // ostatnie 18 wiadomości (user+assistant)
+  private const int MaxPromptChars = 18_000;          // bezpieczny limit długości promptu
+
   private readonly OllamaClient _ollama;
   private readonly CharacterService _characters;
   private readonly SessionMemory _session;
@@ -33,13 +39,18 @@ public sealed class ChatOrchestrator
     var character = await _characters.LoadAsync(characterId, ct);
     var systemPrompt = _characters.BuildSystemPrompt(character);
 
-    // 1) wczytaj pamięć długoterminową (na dysku)
+    // 1) pamięć długoterminowa (dysk)
     var ltm = await _ltm.LoadAsync(characterId, userId);
 
-    // 2) pobierz historię sesji (RAM)
-    var turns = _session.GetTurns(sessionId);
+    // 2) historia sesji (RAM)
+    var turnsAll = _session.GetTurns(sessionId);
 
-    // 3) zbuduj historię
+    // bierzemy ostatnie N tur, bo inaczej prompt rośnie bez końca
+    var turns = turnsAll.Count <= MaxSessionTurnsInPrompt
+        ? turnsAll
+        : turnsAll.Skip(turnsAll.Count - MaxSessionTurnsInPrompt).ToList();
+
+    // 3) historia
     var history = new StringBuilder();
     foreach (var t in turns)
     {
@@ -49,15 +60,15 @@ public sealed class ChatOrchestrator
         history.AppendLine($"{character.Name}: {t.Content}");
     }
 
-    // 4) wyciągnij 5 ostatnich notatek
-    var notes = (ltm.Notes ?? new List<MemoryNote>())
+    // 4) 5 ostatnich notatek
+    var notesList = (ltm.Notes ?? new List<MemoryNote>())
         .OrderByDescending(n => n.AtUtc)
         .Take(5)
         .Select(n => $"- ({n.AtUtc:yyyy-MM-dd}) {n.Topic}: {n.Note} [imp={n.Importance}]");
 
-    var notesBlock = string.Join("\n", notes);
+    var notesBlock = string.Join("\n", notesList);
 
-    // 5) prompt: system + pamięć długoterminowa + historia sesji + nowa wiadomość
+    // 5) prompt
     var prompt =
 $"""
 {systemPrompt}
@@ -81,13 +92,32 @@ Użytkownik: {req.Message}
 {character.Name}:
 """;
 
-    // 6) zapisz user turn do sesji
+    if (prompt.Length > MaxPromptChars)
+    {
+      // przytnij od góry, zostaw końcówkę (najbardziej aktualną)
+      prompt = prompt.Substring(prompt.Length - MaxPromptChars);
+    }
+
+    // 6) zapis user turn do sesji
     _session.Append(sessionId, new ChatTurn { Role = "user", Content = req.Message });
 
     // 7) odpowiedź z modelu
-    var reply = await _ollama.GenerateAsync("llama3.1:8b", prompt, ct);
+    string reply;
+    try
+    {
+      reply = await _ollama.GenerateAsync(DefaultModel, prompt, ct);
+    }
+    catch (OperationCanceledException)
+    {
+      throw;
+    }
+    catch (Exception ex)
+    {
+      // zapis do sesji, żebyś widział w historii że padło (a nie “wieczny loading” bez śladu)
+      reply = $"(Błąd wywołania modelu: {ex.Message})";
+    }
 
-    // 8) zapisz assistant turn po odpowiedzi
+    // 8) zapis assistant turn
     _session.Append(sessionId, new ChatTurn { Role = "assistant", Content = reply });
 
     // 9) update pamięci długoterminowej
@@ -99,36 +129,35 @@ Użytkownik: {req.Message}
     return new ChatResponse
     {
       Reply = reply,
-      UsedModel = "ollama:llama3.1:8b"
+      UsedModel = $"ollama:{DefaultModel}"
     };
   }
 
   private static void UpdateLongTermMemory(LongTermMemory ltm, string userMsg, string assistantMsg)
   {
-    // Bezpieczne inicjalizacje
     ltm.UserProfile ??= new UserProfileMemory();
     ltm.Relationship ??= new RelationshipMemory();
     ltm.Notes ??= new List<MemoryNote>();
 
-    // 0) wyłap imię (jeśli user je poda)
+    // 0) imię
     TryExtractPreferredName(ltm, userMsg);
 
     // 0.5) styl pisania
     UpdateWritingStyle(ltm, userMsg);
 
-    // 0.6) obserwacja cech + lekkie punkty
+    // 0.6) cechy + lekkie punkty
     UpdateObservedTraitsAndScoring(ltm, userMsg);
 
-    // 1) Bazowy progres za normalną rozmowę
+    // 1) bazowy progres
     ltm.Relationship.Friendship += 1;
     ltm.Relationship.Trust += 1;
 
-    // 2) Prosta detekcja agresji po słowach (na start)
+    // 2) agresja po słowach
     var lower = (userMsg ?? "").ToLowerInvariant();
     var rudeWords = new[]
     {
-            "idiota","debil","kurwa","pierdol","spierdal","zjeb","chuj","jeb"
-        };
+      "idiota","debil","kurwa","pierdol","spierdal","zjeb","chuj","jeb"
+    };
 
     var rude = rudeWords.Any(w => lower.Contains(w));
 
@@ -140,18 +169,17 @@ Użytkownik: {req.Message}
     }
     else
     {
-      // brak agresji: hostility powoli spada
       ltm.Relationship.Hostility = Math.Max(0, ltm.Relationship.Hostility - 1);
     }
 
-    // 3) Aktualizacja poziomu relacji
+    // 3) poziom relacji
     ltm.Relationship.CurrentLevel = ComputeLevel(
         ltm.Relationship.Friendship,
         ltm.Relationship.Trust,
         ltm.Relationship.Hostility
     );
 
-    // 4) Dodaj notatkę co kilka wiadomości (żeby nie spamować)
+    // 4) notatka co kilka wiadomości
     if (ltm.Notes.Count == 0 || ltm.Notes.Count % 3 == 0)
     {
       var topic = GuessTopic(userMsg);
@@ -163,7 +191,6 @@ Użytkownik: {req.Message}
         Importance = rude ? 3 : 2
       });
 
-      // tnij notatki do ostatnich 80
       if (ltm.Notes.Count > 80)
       {
         ltm.Notes = ltm.Notes
@@ -174,11 +201,9 @@ Użytkownik: {req.Message}
       }
     }
 
-    // 5) Streszczenie bazowe
+    // 5) streszczenie bazowe
     if (string.IsNullOrWhiteSpace(ltm.Summary))
-    {
       ltm.Summary = "Rozmowa jest w toku. Postać buduje notatki o użytkowniku na podstawie kolejnych wiadomości.";
-    }
   }
 
   private static void TryExtractPreferredName(LongTermMemory ltm, string userMsg)
@@ -188,13 +213,12 @@ Użytkownik: {req.Message}
     var msg = (userMsg ?? "").Trim();
     if (string.IsNullOrWhiteSpace(msg)) return;
 
-    // Wzorce: "mam na imię X", "nazywam się X", "jestem X"
     var patterns = new[]
     {
-            "mam na imię ",
-            "nazywam się ",
-            "jestem "
-        };
+      "mam na imię ",
+      "nazywam się ",
+      "jestem "
+    };
 
     foreach (var p in patterns)
     {
@@ -208,12 +232,9 @@ Użytkownik: {req.Message}
       if (string.IsNullOrWhiteSpace(first)) return;
 
       if (first.Length < 2 || first.Length > 20) return;
-
-      // char.IsLetter działa też dla polskich liter
-      if (!first.All(ch => char.IsLetter(ch))) return;
+      if (!first.All(char.IsLetter)) return;
 
       var name = Capitalize(first);
-
       ltm.UserProfile.PreferredName = name;
 
       ltm.Notes ??= new List<MemoryNote>();
@@ -234,11 +255,7 @@ Użytkownik: {req.Message}
     if (ltm.UserProfile is null) return;
 
     var len = (userMsg ?? "").Trim().Length;
-
-    var style =
-        len <= 40 ? "krótko" :
-        len <= 140 ? "średnio" :
-        "długo";
+    var style = len <= 40 ? "krótko" : len <= 140 ? "średnio" : "długo";
 
     if (string.IsNullOrWhiteSpace(ltm.UserProfile.WritingStyle))
     {
@@ -246,7 +263,7 @@ Użytkownik: {req.Message}
       return;
     }
 
-    // stabilizacja: nie zmieniaj na podstawie bardzo krótkich wiadomości
+    // nie zmieniaj stylu na podstawie bardzo krótkich wiadomości
     if (ltm.UserProfile.WritingStyle != style && len > 60)
       ltm.UserProfile.WritingStyle = style;
   }
@@ -268,7 +285,6 @@ Użytkownik: {req.Message}
     AddTrait(ltm, chaotic, "chaotyczny");
     AddTrait(ltm, flirt, "flirtuje");
 
-    // Lekkie skutki (oprócz głównej rudeWords logiki)
     if (polite)
     {
       ltm.Relationship.Trust += 1;
@@ -276,9 +292,7 @@ Użytkownik: {req.Message}
     }
 
     if (flirt)
-    {
       ltm.Relationship.Romance += 1;
-    }
 
     if (rude)
     {
@@ -304,7 +318,6 @@ Użytkownik: {req.Message}
     if (!ltm.UserProfile.TraitsObserved.Contains(trait))
       ltm.UserProfile.TraitsObserved.Add(trait);
 
-    // limit
     if (ltm.UserProfile.TraitsObserved.Count > 12)
       ltm.UserProfile.TraitsObserved = ltm.UserProfile.TraitsObserved.Take(12).ToList();
   }
@@ -362,4 +375,3 @@ Użytkownik: {req.Message}
     return s.Replace("\r", " ").Replace("\n", " ").Trim();
   }
 }
-// test git dziala
